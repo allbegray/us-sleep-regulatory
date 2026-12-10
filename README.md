@@ -137,6 +137,10 @@ python3 "$REG" kb export --format json --out snapshots/knowledge.json
 python3 "$REG" kb export --jsonl       --out snapshots/knowledge.jsonl
 ```
 
+Notes and files added with `kb ingest` survive `kb init --force`; the force
+rebuild only re-ingests documents that come from `references/`, the guidance
+registry, and `knowledge/seed/`.
+
 When two documents share a URL (a CFR section and its guidance-registry stub
 do), `kb get` picks the first by id and reports `_meta.ambiguous` plus
 `_meta.alternatives`. Pass `--source-type cfr` or use the exact id to choose.
@@ -272,7 +276,7 @@ If the client has no skill system, run the MCP server.
 Tools: `fda_510k_search`, `fda_510k_get`, `fda_classification`,
 `fda_predicates`, `ecfr_get`, `fr_search`, `trials_search`, `pubmed_search`,
 `guidance_search`, `regulatory_snapshot`, `kb_search`, `kb_get`, `kb_stats`,
-`kb_note_add`, `kb_refresh`, `kb_init`.
+`kb_stale`, `kb_note_add`, `kb_refresh`, `kb_init`.
 
 ### CLI
 
@@ -479,13 +483,13 @@ Or use a release artifact:
 
 ```bash
 ./install.sh \
-  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/us-sleep-regulatory-v1.11.3.tar.gz \
+  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/us-sleep-regulatory-v1.12.0.tar.gz \
   --target all --force
 ```
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1 `
-  -From https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/us-sleep-regulatory-v1.11.3.zip `
+  -From https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/us-sleep-regulatory-v1.12.0.zip `
   -Target all -Force
 ```
 
@@ -495,16 +499,16 @@ Release artifacts ship with `SHA256SUMS`. `install.sh --sha256` and
 `install.ps1 -Sha256` verify the archive before extracting it.
 
 ```bash
-SHA="$(curl -fsSL https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/SHA256SUMS | awk '/tar.gz/{print $1}')"
+SHA="$(curl -fsSL https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/SHA256SUMS | awk '/tar.gz/{print $1}')"
 ./install.sh \
-  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/us-sleep-regulatory-v1.11.3.tar.gz \
+  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/us-sleep-regulatory-v1.12.0.tar.gz \
   --target all --sha256 "$SHA"
 ```
 
 ```powershell
 $SHA = (Get-Content .\SHA256SUMS | Select-String '\.zip').Line.Split()[0]
 powershell -ExecutionPolicy Bypass -File .\install.ps1 `
-  -From .\us-sleep-regulatory-v1.11.3.zip -Target all -Sha256 $SHA
+  -From .\us-sleep-regulatory-v1.12.0.zip -Target all -Sha256 $SHA
 ```
 
 ### What an update preserves

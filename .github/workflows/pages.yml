@@ -15,6 +15,7 @@ on:
       - "install.ps1"
       - "agents/**"
       - "commands/**"
+      - "examples/**"
       - "knowledge/**"
       - "references/**"
       - "scripts/**"

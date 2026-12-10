@@ -140,6 +140,10 @@ python3 "$REG" kb export --format json --out snapshots/knowledge.json
 python3 "$REG" kb export --jsonl       --out snapshots/knowledge.jsonl
 ```
 
+`kb note`로 저장한 노트와 `kb ingest`로 넣은 파일은 `kb init --force` 후에도
+유지됩니다. force 재수집은 `references/`, guidance registry, `knowledge/seed/`에서
+나오는 문서만 다시 만듭니다.
+
 CFR 섹션과 guidance registry 항목처럼 두 문서가 같은 URL을 공유하면
 `kb get`은 id 순서로 첫 문서를 고르고 `_meta.ambiguous`와
 `_meta.alternatives`를 함께 반환합니다. `--source-type`이나 정확한 id로
@@ -273,8 +277,8 @@ Test-Path "$env:USERPROFILE\.config\opencode\commands\us-sleep-regulatory.md"
 
 `fda_510k_search`, `fda_510k_get`, `fda_classification`, `fda_predicates`,
 `ecfr_get`, `fr_search`, `trials_search`, `pubmed_search`, `guidance_search`,
-`regulatory_snapshot`, `kb_search`, `kb_get`, `kb_stats`, `kb_note_add`,
-`kb_refresh`, `kb_init`
+`regulatory_snapshot`, `kb_search`, `kb_get`, `kb_stats`, `kb_stale`,
+`kb_note_add`, `kb_refresh`, `kb_init`
 
 ### CLI
 
@@ -503,13 +507,13 @@ powershell -ExecutionPolicy Bypass -File "$env:TEMP\us-sleep-install.ps1" `
 
 ```bash
 ./install.sh \
-  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/us-sleep-regulatory-v1.11.3.tar.gz \
+  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/us-sleep-regulatory-v1.12.0.tar.gz \
   --target all --force
 ```
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1 `
-  -From https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/us-sleep-regulatory-v1.11.3.zip `
+  -From https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/us-sleep-regulatory-v1.12.0.zip `
   -Target all -Force
 ```
 
@@ -519,16 +523,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 `
 `install.ps1 -Sha256`은 압축을 풀기 전에 해시를 검증합니다.
 
 ```bash
-SHA="$(curl -fsSL https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/SHA256SUMS | awk '/tar.gz/{print $1}')"
+SHA="$(curl -fsSL https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/SHA256SUMS | awk '/tar.gz/{print $1}')"
 ./install.sh \
-  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.11.3/us-sleep-regulatory-v1.11.3.tar.gz \
+  --from https://github.com/allbegray/us-sleep-regulatory/releases/download/v1.12.0/us-sleep-regulatory-v1.12.0.tar.gz \
   --target all --sha256 "$SHA"
 ```
 
 ```powershell
 $SHA = (Get-Content .\SHA256SUMS | Select-String '\.zip').Line.Split()[0]
 powershell -ExecutionPolicy Bypass -File .\install.ps1 `
-  -From .\us-sleep-regulatory-v1.11.3.zip -Target all -Sha256 $SHA
+  -From .\us-sleep-regulatory-v1.12.0.zip -Target all -Sha256 $SHA
 ```
 
 ### 업데이트할 때 보존되는 것

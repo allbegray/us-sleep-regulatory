@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.12.0 — 2026-12-10
+
+- `kb init --force` keeps agent notes and files added with `kb ingest`; only
+  rebuildable documents are re-ingested.
+- `kb search` applies `--source-type` / `--status` even when the query is empty.
+- The KB change fingerprint covers every stored field, so a URL or status fix
+  in the registry reaches an existing KB.
+- Negative results (openFDA NOT_FOUND) are cached, and an unextractable 510(k)
+  summary PDF is re-downloaded instead of poisoning the cache.
+- PDF downloads go through the per-host rate limit with retries and write
+  atomically.
+- FTS is retried after a SQLite upgrade, and an outdated KB schema fails with a
+  clear message instead of an opaque "no such column".
+- `predicates` reports the real fetch mode; `cfr-search` returns Markdown.
+- `510k-search` gains `--skip` paging.
+- `trials` forwards `--page-token` and reports `next_page_token`; `pubmed`
+  gains `--abstracts` (opt-in efetch).
+- New `cache prune --days N [--dry-run]` command, and a `kb_stale` MCP tool.
+- `--cache-ttl` no longer overrides per-command TTL defaults; `--jobs` is only
+  accepted on commands that fan out.
+- `snapshot` falls back to the cache directory when the skill directory is
+  read-only.
+
 ## 1.11.3 — 2026-10-23
 
 - Beginner mode now requires Korean role names, not English labels. Sentences

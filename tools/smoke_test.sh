@@ -105,8 +105,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     ids[msg.get("id")] = msg
 assert ids[1]["result"]["serverInfo"]["name"] == "us-sleep-regulatory"
-assert len(ids[2]["result"]["tools"]) == 16
-print("MCP OK: 16 tools")
+assert len(ids[2]["result"]["tools"]) == 17
+print("MCP OK: 17 tools")
 '
 
 echo "== retrieval eval =="

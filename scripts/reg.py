@@ -58,7 +58,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "1.11.3"
+VERSION = "1.12.0"
 OUTPUT_LANG = os.environ.get("US_REG_LANG", "en").strip().lower()
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CACHE_DIR = Path(os.environ.get("US_REG_CACHE", Path.home() / ".cache" / "us-sleep-regulatory"))
@@ -149,6 +149,62 @@ def _cache_write(key: str, url: str, params: dict | None, body: Any) -> None:
     os.replace(tmp, path)
 
 
+def cache_prune(days: int = 30, dry_run: bool = False) -> dict:
+    """Delete HTTP cache entries older than `days` days.
+
+    Entries are not deleted when one caller's TTL expires, because another
+    command may legitimately read the same entry with a longer TTL. This is
+    the explicit cleanup, and it also removes .tmp leftovers from crashes.
+    """
+    cutoff = time.time() - max(0, int(days)) * 86400
+    root = CACHE_DIR / "http"
+    removed: list[str] = []
+    kept = 0
+    freed = 0
+    paths = sorted(p for p in root.glob("*") if p.is_file()) if root.exists() else []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        stamp = stat.st_mtime
+        if path.suffix == ".json":
+            try:
+                stamp = float(json.loads(path.read_text(encoding="utf-8")).get("fetched_at", stamp))
+            except (OSError, json.JSONDecodeError, AttributeError, TypeError, ValueError):
+                pass
+        if stamp > cutoff:
+            kept += 1
+            continue
+        if not dry_run:
+            try:
+                path.unlink()
+            except OSError:
+                kept += 1
+                continue
+        removed.append(path.name)
+        freed += stat.st_size
+    out = {
+        "_meta": {
+            "source": "local HTTP cache",
+            "path": str(root),
+            "retrieved_at": utcnow(),
+            "fetch": "local",
+            "days": days,
+            "dry_run": dry_run,
+        },
+        "removed": len(removed),
+        "kept": kept,
+        "freed_bytes": freed,
+    }
+    out["_md"] = (
+        f"**Cache prune** ({'dry run' if dry_run else 'done'}) — `{root}`\n\n"
+        f"- Removed: **{len(removed)}** entries ({freed} bytes)\n"
+        f"- Kept: **{kept}** entries\n"
+    )
+    return out
+
+
 def _host_semaphore(host: str) -> threading.Semaphore:
     with _HOST_SEM_LOCK:
         semaphore = _HOST_SEMAPHORES.get(host)
@@ -190,8 +246,12 @@ def _request(
                         data = gzip.decompress(data)
                     return data.decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            if exc.headers.get("Content-Encoding", "").lower() == "gzip":
+            try:
+                raw = exc.read()
+                headers = exc.headers
+            finally:
+                exc.close()
+            if headers.get("Content-Encoding", "").lower() == "gzip":
                 try:
                     raw = gzip.decompress(raw)
                 except OSError:
@@ -242,7 +302,11 @@ def _get_json(
     try:
         text = _request(url, params, headers=headers)
     except ApiNotFound:
-        return {"results": [], "meta": {"not_found": True}}, {"cached": False, "not_found": True}
+        # Negative-cache the miss: a nonexistent K number or an empty search
+        # would otherwise hit the network on every run. --no-cache still bypasses it.
+        body = {"results": [], "meta": {"not_found": True}}
+        _cache_write(key, url, cache_params if cache_params is not None else params, body)
+        return body, {"cached": False, "not_found": True}
     try:
         body = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -251,20 +315,46 @@ def _get_json(
     return body, {"cached": False}
 
 
-def _download(url: str, path: Path, timeout: int = 90) -> Path:
-    """Download a binary file (PDF) without UTF-8 decoding."""
+def _download(url: str, path: Path, timeout: int = 90, retries: int = 3) -> Path:
+    """Download a binary file (PDF) without UTF-8 decoding.
+
+    Goes through the same per-host semaphore and retry policy as JSON calls,
+    and writes atomically so a killed process cannot leave a truncated PDF
+    that every later run trusts.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": UA, "Accept": "application/pdf", "Accept-Encoding": "identity"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
-        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-            data = gzip.decompress(data)
+    host = urllib.parse.urlparse(url).netloc
+    data: bytes | None = None
+    for attempt in range(retries):
+        try:
+            with _host_semaphore(host):
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = resp.read()
+                    if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                        data = gzip.decompress(data)
+            break
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(1.5 ** attempt)
+                continue
+            raise RegError(f"HTTP {exc.code} downloading {url}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < retries - 1:
+                time.sleep(1.5 ** attempt)
+                continue
+            raise RegError(f"Network error downloading {url}: {exc.reason}") from exc
+    if data is None:
+        raise RegError(f"Download failed for {url}")
     if not data.startswith(b"%PDF"):
         raise RegError(f"Expected a PDF from {url}, got {len(data)} bytes starting {data[:20]!r}")
-    path.write_bytes(data)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
     return path
 
 
@@ -466,6 +556,7 @@ def fda_510k_search(
     decision_to: str | None = None,
     raw_search: str | None = None,
     limit: int = 20,
+    skip: int = 0,
     use_cache: bool = True,
     ttl: int = DEFAULT_TTL,
 ) -> dict:
@@ -486,6 +577,8 @@ def fda_510k_search(
         clauses.append(f"decision_date:[{start} TO {end}]")
     search = " AND ".join(clauses) or "_exists_:k_number"
     params: dict[str, Any] = {"search": search, "limit": max(1, min(int(limit), 100))}
+    if skip:
+        params["skip"] = max(0, min(int(skip), 25000))
     request_params = dict(params)
     if OPENFDA_KEY:
         request_params["api_key"] = OPENFDA_KEY
@@ -580,10 +673,20 @@ def fda_510k_get(
     record["summary_text"] = None
     if fetch_summary and pdf_url:
         pdf_path = CACHE_DIR / "pdfs" / f"{k_number}.pdf"
+        text, method = None, "none"
+        if pdf_path.exists():
+            text, method = _extract_pdf_text(pdf_path)
+            if not text:
+                # A truncated or unextractable PDF must not poison the cache:
+                # drop it so this run downloads a fresh copy.
+                try:
+                    pdf_path.unlink()
+                except OSError:
+                    pass
         if not pdf_path.exists():
             _download(pdf_url, pdf_path)
+            text, method = _extract_pdf_text(pdf_path)
         record["summary_pdf_path"] = str(pdf_path)
-        text, method = _extract_pdf_text(pdf_path)
         record["summary_text"] = (text or "")[:30000] if text else None
         record["summary_extraction_method"] = method
         if not text:
@@ -703,11 +806,7 @@ def fda_predicates(product_code: str, limit: int = 100, use_cache: bool = True, 
         for meta in (classification.get("_meta"), clearances.get("_meta"))
         if isinstance(meta, dict) and meta.get("fetch")
     }
-    for value in cfr.values():
-        if isinstance(value, dict) and isinstance(value.get("_meta"), dict):
-            if value["_meta"].get("fetch"):
-                fetch_modes.add(value["_meta"]["fetch"])
-    fetch_mode = fetch_modes.pop() if len(fetch_modes) == 1 else "mixed"
+    fetch_mode = fetch_modes.pop() if len(fetch_modes) == 1 else ("mixed" if fetch_modes else "live")
     out = {
         "_meta": {
             **clearances["_meta"],
@@ -841,10 +940,16 @@ def ecfr_search(query: str, title: str | None = None, limit: int = 10, use_cache
                 else None,
             }
         )
-    return {
+    out = {
         "_meta": _meta("eCFR search", f"{ECFR}/api/search/v1/results", params, cache),
         "results": results,
     }
+    if results:
+        out["_md"] = _md_table(
+            ["Citation", "Headings", "Title"],
+            [[r["citation"], r["headings"], r["title"]] for r in results],
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +1040,7 @@ def trials_search(
     intervention: str | None = None,
     term: str | None = None,
     status: str | None = None,
+    page_token: str | None = None,
     limit: int = 20,
     use_cache: bool = True,
     ttl: int = 86400,
@@ -954,6 +1060,8 @@ def trials_search(
         params["query.term"] = term
     if status:
         params["filter.overallStatus"] = status
+    if page_token:
+        params["pageToken"] = page_token
     body, cache = _get_json(f"{CTGOV}/studies", params, ttl=ttl, use_cache=use_cache)
     results = []
     for study in body.get("studies", []):
@@ -982,6 +1090,7 @@ def trials_search(
             }
         )
     meta = _meta("ClinicalTrials.gov API v2", f"{CTGOV}/studies", params, cache)
+    meta["next_page_token"] = body.get("nextPageToken")
     out = {"_meta": meta, "results": results}
     if results:
         out["_md"] = _md_table(
@@ -994,7 +1103,50 @@ def trials_search(
     return out
 
 
-def pubmed_search(term: str, limit: int = 10, sort: str = "relevance", use_cache: bool = True, ttl: int = 86400) -> dict:
+def _parse_pubmed_abstracts(xml_text: str) -> dict[str, str]:
+    """Map PMID to abstract text from a PubMed efetch XML response."""
+    abstracts: dict[str, str] = {}
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return abstracts
+    for article in root.iter("PubmedArticle"):
+        pmid = (article.findtext(".//MedlineCitation/PMID") or "").strip()
+        if not pmid:
+            continue
+        parts: list[str] = []
+        for node in article.iterfind(".//Abstract/AbstractText"):
+            text = _clean("".join(node.itertext()))
+            if not text:
+                continue
+            label = (node.get("Label") or "").strip()
+            parts.append(f"{label}: {text}" if label else text)
+        if parts:
+            abstracts[pmid] = "\n".join(parts)
+    return abstracts
+
+
+def _pubmed_abstracts(ids: list[str], use_cache: bool = True, ttl: int = 86400) -> dict[str, str]:
+    params: dict[str, Any] = {
+        "db": "pubmed",
+        "id": ",".join(ids),
+        "retmode": "xml",
+        "tool": "us-sleep-regulatory-skill",
+    }
+    if NCBI_EMAIL:
+        params["email"] = NCBI_EMAIL
+    xml_text, _ = _get_text(f"{NCBI}/efetch.fcgi", params, ttl=ttl, use_cache=use_cache)
+    return _parse_pubmed_abstracts(xml_text)
+
+
+def pubmed_search(
+    term: str,
+    limit: int = 10,
+    sort: str = "relevance",
+    abstracts: bool = False,
+    use_cache: bool = True,
+    ttl: int = 86400,
+) -> dict:
     params: dict[str, Any] = {
         "db": "pubmed",
         "term": term,
@@ -1023,22 +1175,30 @@ def pubmed_search(term: str, limit: int = 10, sort: str = "relevance", use_cache
         summary_params["email"] = NCBI_EMAIL
     summary, cache2 = _get_json(f"{NCBI}/esummary.fcgi", summary_params, ttl=ttl, use_cache=use_cache)
     result_map = summary.get("result") or {}
+    abstract_map: dict[str, str] = {}
+    if abstracts:
+        try:
+            abstract_map = _pubmed_abstracts(ids, use_cache=use_cache, ttl=ttl)
+        except RegError:
+            # Abstracts are an enrichment; a failed efetch must not lose the citations.
+            abstract_map = {}
     results = []
     for pmid in result_map.get("uids", ids):
         item = result_map.get(pmid) or {}
         authors = [a.get("name") for a in (item.get("authors") or [])][:3]
         doi = next((a.get("value") for a in (item.get("articleids") or []) if a.get("idtype") == "doi"), None)
-        results.append(
-            {
-                "pmid": pmid,
-                "title": item.get("title"),
-                "journal": item.get("fulljournalname") or item.get("source"),
-                "pubdate": item.get("pubdate"),
-                "authors": authors,
-                "doi": doi,
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-            }
-        )
+        entry = {
+            "pmid": pmid,
+            "title": item.get("title"),
+            "journal": item.get("fulljournalname") or item.get("source"),
+            "pubdate": item.get("pubdate"),
+            "authors": authors,
+            "doi": doi,
+            "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+        }
+        if abstracts:
+            entry["abstract"] = abstract_map.get(pmid)
+        results.append(entry)
     meta = _meta("PubMed E-utilities", f"{NCBI}/esearch.fcgi", params, cache1)
     meta["count"] = (search.get("esearchresult") or {}).get("count")
     out = {"_meta": meta, "results": results}
@@ -1111,7 +1271,10 @@ def guidance_search(
         ).lower()
         if query and query.lower() not in haystack:
             continue
-        if topic and topic.lower() not in [t.lower() for t in entry.get("topics", [])]:
+        entry_topics = entry.get("topics") or []
+        if isinstance(entry_topics, str):
+            entry_topics = [entry_topics]
+        if topic and topic.lower() not in [t.lower() for t in entry_topics]:
             continue
         if status and status.lower() != str(entry.get("status", "")).lower():
             continue
@@ -1261,7 +1424,14 @@ def build_snapshot(
     bundle["pubmed"] = results.get("pubmed") or {"_error": errors.get("pubmed", "unknown error")}
 
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    try:
+        out_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # A read-only install (system-wide path) must not lose the snapshot:
+        # fall back to the cache directory and say where it went.
+        out_path = CACHE_DIR / "snapshots"
+        out_path.mkdir(parents=True, exist_ok=True)
+        bundle["_meta"]["out_dir_fallback"] = f"{out_dir} not writable ({exc}); wrote to {out_path}"
     stamp = dt.date.today().isoformat()
     json_path = out_path / f"{stamp}-regulatory-snapshot.json"
     md_path = out_path / f"{stamp}-regulatory-snapshot.md"
@@ -1446,16 +1616,55 @@ def _kb_fts_enabled(conn: sqlite3.Connection) -> bool:
     return _kb_meta_get(conn, "fts") == "1"
 
 
-def _kb_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(KB_SCHEMA)
+def _kb_try_fts(conn: sqlite3.Connection) -> bool:
+    """Create the FTS index if this SQLite build supports FTS5.
+
+    Records the SQLite version of a failed probe so a later run on a
+    different build can retry instead of staying disabled forever.
+    """
     try:
         conn.executescript(KB_FTS_SCHEMA)
+        # Rebuild indexes documents ingested while FTS was unavailable.
+        conn.execute("INSERT INTO documents_fts(documents_fts) VALUES('rebuild')")
         _kb_meta_set(conn, "fts", "1")
+        return True
     except sqlite3.OperationalError:
-        # SQLite built without FTS5: search falls back to LIKE.
         _kb_meta_set(conn, "fts", "0")
+        _kb_meta_set(conn, "fts_probe_sqlite", sqlite3.sqlite_version)
+        return False
+
+
+def _kb_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(KB_SCHEMA)
+    _kb_try_fts(conn)
     _kb_meta_set(conn, "schema_version", KB_SCHEMA_VERSION)
     conn.commit()
+
+
+KB_REQUIRED_COLUMNS = {
+    "documents": {
+        "id", "source", "source_type", "title", "citation", "url", "retrieved_at",
+        "as_of", "status", "tags", "text", "metadata", "sha256", "ttl_days",
+    },
+    "meta": {"key", "value"},
+    "sources": {"name", "last_refresh", "last_status", "detail"},
+}
+
+
+def _kb_verify_schema(conn: sqlite3.Connection) -> None:
+    """Fail loudly when a stored KB predates the current schema.
+
+    CREATE TABLE IF NOT EXISTS never adds a missing column, so without this
+    check an old KB fails later with an opaque "no such column" error.
+    """
+    for table, required in KB_REQUIRED_COLUMNS.items():
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        missing = required - columns
+        if missing:
+            raise RegError(
+                f"Local KB schema is outdated (missing {table}.{', '.join(sorted(missing))}). "
+                f"Delete {kb_path()} and rerun the command."
+            )
 
 
 def _kb_split_frontmatter(raw: str) -> tuple[dict[str, str], str]:
@@ -1479,9 +1688,33 @@ def _first_heading(text: str) -> str | None:
     return None
 
 
+def _kb_fingerprint(doc: dict[str, Any]) -> str:
+    """Hash every mutable field, not just the body text.
+
+    A URL or status fix in the registry must reach an existing KB, so the
+    fingerprint covers exactly the values _kb_upsert writes. retrieved_at is
+    deliberately excluded: an unchanged document keeps its original retrieval
+    date, so staleness stays honest. The value is stored in the sha256 column.
+    """
+    payload = {
+        "source": doc.get("source") or "local",
+        "source_type": doc.get("source_type") or "internal",
+        "title": doc.get("title") or doc["id"],
+        "citation": doc.get("citation"),
+        "url": doc.get("url"),
+        "as_of": doc.get("as_of"),
+        "status": doc.get("status") or "internal",
+        "tags": doc.get("tags") or "",
+        "text": doc.get("text") or "",
+        "metadata": doc.get("metadata") or {},
+        "ttl_days": doc.get("ttl_days"),
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _kb_upsert(conn: sqlite3.Connection, doc: dict[str, Any]) -> str:
-    text = doc.get("text") or ""
-    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    sha = _kb_fingerprint(doc)
     existing = conn.execute("SELECT sha256 FROM documents WHERE id = ?", (doc["id"],)).fetchone()
     if existing and existing["sha256"] == sha:
         return "unchanged"
@@ -1517,7 +1750,7 @@ def _kb_upsert(conn: sqlite3.Connection, doc: dict[str, Any]) -> str:
             doc.get("as_of"),
             doc.get("status") or "internal",
             doc.get("tags") or "",
-            text,
+            doc.get("text") or "",
             json.dumps(doc.get("metadata") or {}, ensure_ascii=False),
             sha,
             doc.get("ttl_days"),
@@ -1688,6 +1921,11 @@ def _kb_connect(auto_init: bool = True) -> sqlite3.Connection:
         schema_version = None
     if schema_version != KB_SCHEMA_VERSION:
         _kb_schema(conn)
+        _kb_verify_schema(conn)
+    elif not _kb_fts_enabled(conn) and _kb_meta_get(conn, "fts_probe_sqlite") != sqlite3.sqlite_version:
+        # FTS was disabled by an older SQLite build; retry once per build.
+        if _kb_try_fts(conn):
+            conn.commit()
     if auto_init and not _kb_meta_get(conn, "initialized"):
         _kb_init_conn(conn)
     return conn
@@ -1748,7 +1986,12 @@ def _kb_stats_conn(conn: sqlite3.Connection) -> dict[str, Any]:
 def kb_init(force: bool = False) -> dict:
     conn = _kb_connect(auto_init=False)
     if force:
-        conn.execute("DELETE FROM documents")
+        # Only rebuildable documents are re-ingested from references/, the
+        # guidance registry, and knowledge/seed. Agent notes and files the
+        # agent ingested are user data, so a force reinit keeps them.
+        conn.execute(
+            "DELETE FROM documents WHERE id NOT LIKE 'note:%' AND id NOT LIKE 'ingest:%'"
+        )
         conn.execute("DELETE FROM sources")
         conn.commit()
     counts = _kb_init_conn(conn)
@@ -1804,6 +2047,9 @@ def _search_terms(query: str) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()
     for token in raw:
+        # "device." tokenizes to "device." but the FTS/LIKE backends index
+        # "device": drop trailing sentence punctuation, keep inner dots (820.1).
+        token = token.rstrip(".-") or token
         key = token.lower()
         if key in seen:
             continue
@@ -1965,15 +2211,25 @@ def kb_search(
     limit = max(1, min(int(limit), 50))
     conn = _kb_connect()
     if not query:
-        rows = [
-            dict(row)
-            for row in conn.execute(
-                "SELECT id, source, source_type, title, citation, url, retrieved_at, as_of, status, tags, "
-                "substr(text, 1, 320) AS snippet, 0.0 AS rank "
-                "FROM documents ORDER BY retrieved_at DESC LIMIT ?",
-                (limit,),
-            )
-        ]
+        # Filters must apply even without a query, otherwise
+        # `kb search --source-type cfr` silently returns every document.
+        sql = (
+            "SELECT id, source, source_type, title, citation, url, retrieved_at, as_of, status, tags, "
+            "substr(text, 1, 320) AS snippet, 0.0 AS rank FROM documents"
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source_type:
+            clauses.append("source_type = ?")
+            params.append(source_type)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY retrieved_at DESC LIMIT ?"
+        params.append(limit)
+        rows = [dict(row) for row in conn.execute(sql, params)]
     else:
         rows = _kb_search_fts(conn, query, limit, source_type, status)
         # Add exact id/citation/URL hits and short queries that FTS may miss.
@@ -2488,24 +2744,30 @@ def _kb_fetch_cfr(title: str, ref: str, is_part: bool, use_cache: bool = True, t
 
 def _kb_fetch_classification(code: str, use_cache: bool = True, ttl: int = DEFAULT_TTL) -> list[dict]:
     data = fda_classification(product_code=code, use_cache=use_cache, ttl=ttl)
-    return [
-        {
-            "id": f"classification-{code}",
-            "source": "openFDA device/classification",
-            "source_type": "classification",
-            "title": f"{code} — {record.get('device_name')}",
-            "citation": record.get("regulation_number"),
-            "url": record.get("fda_url"),
-            "retrieved_at": data["_meta"]["retrieved_at"],
-            "as_of": data["_meta"].get("openfda_last_updated"),
-            "status": "data",
-            "tags": f"device,classification,{code}",
-            "text": json.dumps(record, ensure_ascii=False, indent=2),
-            "metadata": {"product_code": code},
-            "ttl_days": 30,
-        }
-        for record in data.get("results", [])
-    ]
+    records = data.get("results", [])
+    docs = []
+    for index, record in enumerate(records):
+        # One record keeps the historical id; several records must not
+        # overwrite each other in the KB.
+        doc_id = f"classification-{code}" if len(records) == 1 else f"classification-{code}-{index + 1}"
+        docs.append(
+            {
+                "id": doc_id,
+                "source": "openFDA device/classification",
+                "source_type": "classification",
+                "title": f"{code} — {record.get('device_name')}",
+                "citation": record.get("regulation_number"),
+                "url": record.get("fda_url"),
+                "retrieved_at": data["_meta"]["retrieved_at"],
+                "as_of": data["_meta"].get("openfda_last_updated"),
+                "status": "data",
+                "tags": f"device,classification,{code}",
+                "text": json.dumps(record, ensure_ascii=False, indent=2),
+                "metadata": {"product_code": code},
+                "ttl_days": 30,
+            }
+        )
+    return docs
 
 
 def _kb_fetch_510k(code: str, use_cache: bool = True, ttl: int = DEFAULT_TTL) -> list[dict]:
@@ -2892,7 +3154,7 @@ def _print_output(data: dict, fmt: str = "json", out: str | None = None) -> None
 def _common_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--no-cache", action="store_true", help="Bypass cache reads (still writes cache).")
-    p.add_argument("--cache-ttl", type=int, default=DEFAULT_TTL, help=f"Cache TTL seconds (default {DEFAULT_TTL}).")
+    p.add_argument("--cache-ttl", type=int, default=None, help="Cache TTL seconds (default: per command, usually 86400; 0 disables reads).")
     # None means "use the command's default": JSON for API commands, Markdown
     # for `kb export`. Resolving it per command keeps `--format json` honest
     # instead of silently falling back to another default.
@@ -2904,7 +3166,6 @@ def _common_parser() -> argparse.ArgumentParser:
         help="Human-readable Markdown language (default: US_REG_LANG or en). JSON keys stay English.",
     )
     p.add_argument("--out", help="Write full JSON output to this path.")
-    p.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help=f"Parallel HTTP workers (default {DEFAULT_JOBS}, max 12).")
     return p
 
 
@@ -2926,6 +3187,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--decision-to")
     p.add_argument("--raw-search", help="Raw openFDA search expression (advanced).")
     p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--skip", type=int, default=0, help="Offset for paging through results (openFDA skip).")
 
     p = sub.add_parser("510k-get", parents=[common], help="Get one 510(k)/De Novo record.")
     p.add_argument("k_number")
@@ -2968,12 +3230,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--intervention")
     p.add_argument("--term")
     p.add_argument("--status")
+    p.add_argument("--page-token", help="nextPageToken from a previous trials search.")
     p.add_argument("--limit", type=int, default=20)
 
     p = sub.add_parser("pubmed", parents=[common], help="Search PubMed via E-utilities.")
     p.add_argument("--term", required=True)
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--sort", default="relevance")
+    p.add_argument("--abstracts", action="store_true", help="Fetch abstracts with efetch (one extra request).")
 
     p = sub.add_parser("guidance", parents=[common], help="Search the local curated guidance registry.")
     p.add_argument("--query")
@@ -2985,16 +3249,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--product-code", action="append", dest="product_codes")
     p.add_argument("--query", default="insomnia")
     p.add_argument("--out-dir", default=str(SKILL_DIR / "snapshots"))
+    p.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help=f"Parallel HTTP workers (default {DEFAULT_JOBS}, max 12).")
 
     p = sub.add_parser("kb", help="Local knowledge base (offline-first search).")
     kb_sub = p.add_subparsers(dest="kb_command", required=True)
 
     kp = kb_sub.add_parser("init", parents=[common], help="Initialize the local KB from references, guidance, and seed.")
-    kp.add_argument("--force", action="store_true", help="Clear the KB and re-ingest everything.")
+    kp.add_argument("--force", action="store_true", help="Re-ingest rebuildable documents; agent notes and ingested files are kept.")
 
     kp = kb_sub.add_parser("refresh", parents=[common], help="Refresh core official sources into the local KB.")
     kp.add_argument("--extended", action="store_true", help="Also refresh Federal Register, ClinicalTrials.gov, and PubMed.")
     kp.add_argument("--summaries", action="store_true", help="Download and extract 510(k) summary PDFs (needs pdftotext, mutool, or pypdf).")
+    kp.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help=f"Parallel HTTP workers (default {DEFAULT_JOBS}, max 12).")
 
     kp = kb_sub.add_parser("search", parents=[common], help="Search the local KB (no network).")
     kp.add_argument("query", nargs="?", default="")
@@ -3041,11 +3307,21 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", parents=[common], help="Check every upstream source.")
     sub.add_parser("sources", parents=[common], help="Print the source catalog summary.")
 
+    p = sub.add_parser("cache", help="Manage the local HTTP response cache.")
+    cache_sub = p.add_subparsers(dest="cache_command", required=True)
+    cp = cache_sub.add_parser("prune", parents=[common], help="Delete cached HTTP responses older than N days.")
+    cp.add_argument("--days", type=int, default=30)
+    cp.add_argument("--dry-run", action="store_true")
+
     args = parser.parse_args(argv)
     global OUTPUT_LANG
     OUTPUT_LANG = (args.lang or os.environ.get("US_REG_LANG") or "en").strip().lower()
     uc = not args.no_cache
-    ttl = args.cache_ttl
+
+    def ttl_for(default: int) -> int:
+        return default if args.cache_ttl is None else args.cache_ttl
+
+    ttl = ttl_for(DEFAULT_TTL)
     fmt = args.format or "json"
 
     if args.command == "510k-search":
@@ -3058,6 +3334,7 @@ def main(argv: list[str] | None = None) -> int:
             decision_to=args.decision_to,
             raw_search=args.raw_search,
             limit=args.limit,
+            skip=args.skip,
             use_cache=uc,
             ttl=ttl,
         )
@@ -3087,22 +3364,30 @@ def main(argv: list[str] | None = None) -> int:
             until=args.until,
             limit=args.limit,
             use_cache=uc,
-            ttl=ttl,
+            ttl=ttl_for(3600),
         )
     elif args.command == "fr-get":
-        data = fr_get(args.document_number, use_cache=uc, ttl=ttl)
+        data = fr_get(args.document_number, use_cache=uc, ttl=ttl_for(86400))
     elif args.command == "trials":
         data = trials_search(
             condition=args.condition,
             intervention=args.intervention,
             term=args.term,
             status=args.status,
+            page_token=args.page_token,
             limit=args.limit,
             use_cache=uc,
-            ttl=ttl,
+            ttl=ttl_for(86400),
         )
     elif args.command == "pubmed":
-        data = pubmed_search(args.term, limit=args.limit, sort=args.sort, use_cache=uc, ttl=ttl)
+        data = pubmed_search(
+            args.term,
+            limit=args.limit,
+            sort=args.sort,
+            abstracts=args.abstracts,
+            use_cache=uc,
+            ttl=ttl_for(86400),
+        )
     elif args.command == "kb":
         if args.kb_command == "init":
             data = kb_init(force=args.force)
@@ -3167,6 +3452,8 @@ def main(argv: list[str] | None = None) -> int:
         catalog = SKILL_DIR / "references" / "source-catalog.md"
         print(catalog.read_text(encoding="utf-8") if catalog.exists() else "source catalog missing")
         return 0
+    elif args.command == "cache":
+        data = cache_prune(days=args.days, dry_run=args.dry_run)
     else:
         parser.error(f"unknown command {args.command}")
         return 2

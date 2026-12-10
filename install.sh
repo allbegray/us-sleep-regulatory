@@ -26,7 +26,7 @@ set -euo pipefail
 
 SKILL_NAME="us-sleep-regulatory"
 SKILL_DISPLAY="US Sleep Regulatory"
-DEFAULT_VERSION="1.11.3"
+DEFAULT_VERSION="1.12.0"
 REPO_SLUG="${US_SLEEP_REG_REPO:-}"
 VERSION="${US_SLEEP_REG_VERSION:-$DEFAULT_VERSION}"
 if [[ -n "${US_SLEEP_REG_TARBALL:-}" ]]; then
@@ -143,6 +143,10 @@ purge_data() {
   local kb_file="${US_REG_KB:-$cache_root/kb.sqlite}"
   case "$cache_root" in
     ""|"/"|"$HOME"|"$HOME/") die "refusing to purge unsafe path: $cache_root" ;;
+  esac
+  case "$cache_root" in
+    /*) ;;
+    *) die "refusing to purge a relative path: $cache_root" ;;
   esac
   echo
   if [[ "$YES" == 1 ]]; then

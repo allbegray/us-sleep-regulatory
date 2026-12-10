@@ -50,7 +50,7 @@ param(
 $ErrorActionPreference = "Stop"
 $SkillName = "us-sleep-regulatory"
 $SkillDisplay = "US Sleep Regulatory"
-$DefaultVersion = "1.11.3"
+$DefaultVersion = "1.12.0"
 
 $Repo = "allbegray/us-sleep-regulatory"
 if ($env:US_SLEEP_REG_REPO) { $Repo = $env:US_SLEEP_REG_REPO }
@@ -510,48 +510,50 @@ if ($Uninstall) {
     exit 0
 }
 
-$SourceDir = Resolve-Source
-$script:Python = Ensure-Python
-$installedVersion = $Version
-$versionFile = Find-DistFile "VERSION"
-if ($versionFile) { $installedVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
+try {
+    $SourceDir = Resolve-Source
+    $script:Python = Ensure-Python
+    $installedVersion = $Version
+    $versionFile = Find-DistFile "VERSION"
+    if ($versionFile) { $installedVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
 
-Write-Host "Installing $SkillDisplay v$installedVersion"
-Write-Host "  from: $SourceDir"
-foreach ($dest in $dests) { Install-One $dest }
-foreach ($dir in $commandDirs) { Install-OpenCodeCommand $opencodeSourceDest $dir }
+    Write-Host "Installing $SkillDisplay v$installedVersion"
+    Write-Host "  from: $SourceDir"
+    foreach ($dest in $dests) { Install-One $dest }
+    foreach ($dir in $commandDirs) { Install-OpenCodeCommand $opencodeSourceDest $dir }
 
-if (-not $NoDoctor) {
-    Write-Host ""
-    Write-Host "== source health check =="
-    try { Invoke-Doctor $dests[0] }
-    catch {
-        Write-Warning "The health check failed. The skill is installed; run it later:"
-        Write-Warning "  $(Get-PythonDisplay) `"$($dests[0])\scripts\reg.py`" doctor"
+    if (-not $NoDoctor) {
+        Write-Host ""
+        Write-Host "== source health check =="
+        try { Invoke-Doctor $dests[0] }
+        catch {
+            Write-Warning "The health check failed. The skill is installed; run it later:"
+            Write-Warning "  $(Get-PythonDisplay) `"$($dests[0])\scripts\reg.py`" doctor"
+        }
     }
-}
 
-Write-Host ""
-Write-Host "Installed: $SkillDisplay v$installedVersion"
-foreach ($dest in $dests) { Write-Host "Path: $dest" }
-$py = Get-PythonDisplay
-if ($script:Python) { Write-Host "Python: $($script:Python.Version) ($py)" } else { Write-Host "Python: NOT FOUND" }
-Write-Host ""
-Write-Host "How to invoke:"
-Write-Host "  Codex CLI     `$us-sleep-regulatory  (or /skills to list)"
-Write-Host "  Claude Code   /us-sleep-regulatory"
-Write-Host "  OpenCode      /us-sleep-regulatory  (or @us-sleep-regulatory)"
-Write-Host "  CLI           $py `"$($dests[0])\scripts\reg.py`" --help"
-Write-Host ""
-Write-Host "First commands:"
-Write-Host "  $py `"$($dests[0])\scripts\reg.py`" predicates --product-code QVO --format md"
-Write-Host "  $py `"$($dests[0])\scripts\reg.py`" doctor"
-Write-Host ""
-Write-Host "Update:    re-run with -Force"
-Write-Host "Verify:    .\install.ps1 -Target $Target -Verify"
-Write-Host "Uninstall: .\install.ps1 -Target $Target -Uninstall"
-Write-Host "Purge:     .\install.ps1 -Target $Target -Uninstall -Purge -Yes"
-
-foreach ($tmp in $TempDirs) {
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host ""
+    Write-Host "Installed: $SkillDisplay v$installedVersion"
+    foreach ($dest in $dests) { Write-Host "Path: $dest" }
+    $py = Get-PythonDisplay
+    if ($script:Python) { Write-Host "Python: $($script:Python.Version) ($py)" } else { Write-Host "Python: NOT FOUND" }
+    Write-Host ""
+    Write-Host "How to invoke:"
+    Write-Host "  Codex CLI     `$us-sleep-regulatory  (or /skills to list)"
+    Write-Host "  Claude Code   /us-sleep-regulatory"
+    Write-Host "  OpenCode      /us-sleep-regulatory  (or @us-sleep-regulatory)"
+    Write-Host "  CLI           $py `"$($dests[0])\scripts\reg.py`" --help"
+    Write-Host ""
+    Write-Host "First commands:"
+    Write-Host "  $py `"$($dests[0])\scripts\reg.py`" predicates --product-code QVO --format md"
+    Write-Host "  $py `"$($dests[0])\scripts\reg.py`" doctor"
+    Write-Host ""
+    Write-Host "Update:    re-run with -Force"
+    Write-Host "Verify:    .\install.ps1 -Target $Target -Verify"
+    Write-Host "Uninstall: .\install.ps1 -Target $Target -Uninstall"
+    Write-Host "Purge:     .\install.ps1 -Target $Target -Uninstall -Purge -Yes"
+} finally {
+    foreach ($tmp in $TempDirs) {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

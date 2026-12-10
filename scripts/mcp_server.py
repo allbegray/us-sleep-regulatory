@@ -7,7 +7,8 @@ JSON-RPC over stdio can use these tools:
 
   fda_510k_search, fda_510k_get, fda_classification, fda_predicates,
   ecfr_get, fr_search, trials_search, pubmed_search, guidance_search,
-  regulatory_snapshot
+  regulatory_snapshot, kb_search, kb_get, kb_stats, kb_stale, kb_note_add,
+  kb_refresh, kb_init
 
 OpenCode config (project opencode.jsonc):
 
@@ -59,6 +60,7 @@ TOOLS: list[dict[str, Any]] = [
                 "decision_from": {"type": "string", "description": "YYYY-MM-DD."},
                 "decision_to": {"type": "string", "description": "YYYY-MM-DD."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "skip": {"type": "integer", "minimum": 0, "default": 0, "description": "Offset for paging."},
             }
         ),
     },
@@ -131,6 +133,7 @@ TOOLS: list[dict[str, Any]] = [
                 "intervention": {"type": "string"},
                 "term": {"type": "string"},
                 "status": {"type": "string"},
+                "page_token": {"type": "string", "description": "nextPageToken from a previous search."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             }
         ),
@@ -143,6 +146,7 @@ TOOLS: list[dict[str, Any]] = [
                 "term": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
                 "sort": {"type": "string", "default": "relevance"},
+                "abstracts": {"type": "boolean", "default": False, "description": "Fetch abstracts with efetch."},
             },
             ["term"],
         ),
@@ -186,6 +190,15 @@ TOOLS: list[dict[str, Any]] = [
         "name": "kb_stats",
         "description": "Show local KB document counts, source types, FTS status, last init/refresh, and staleness. Run this first to decide whether a refresh is needed.",
         "inputSchema": _schema({}),
+    },
+    {
+        "name": "kb_stale",
+        "description": "List local KB documents past their TTL, oldest first. Use it to decide what to refresh.",
+        "inputSchema": _schema(
+            {
+                "days": {"type": "integer", "minimum": 0, "description": "Override the per-document TTL in days."},
+            }
+        ),
     },
     {
         "name": "kb_note_add",
@@ -238,7 +251,7 @@ def _dispatch(name: str, args: dict[str, Any]) -> dict:
 
     if name == "fda_510k_search":
         return reg.fda_510k_search(
-            **pick("query", "product_code", "applicant", "k_number", "decision_from", "decision_to", "limit")
+            **pick("query", "product_code", "applicant", "k_number", "decision_from", "decision_to", "limit", "skip")
         )
     if name == "fda_510k_get":
         return reg.fda_510k_get(**pick("k_number", "fetch_summary"))
@@ -251,9 +264,9 @@ def _dispatch(name: str, args: dict[str, Any]) -> dict:
     if name == "fr_search":
         return reg.fr_search(**pick("term", "agency", "doc_type", "since", "until", "limit"))
     if name == "trials_search":
-        return reg.trials_search(**pick("condition", "intervention", "term", "status", "limit"))
+        return reg.trials_search(**pick("condition", "intervention", "term", "status", "page_token", "limit"))
     if name == "pubmed_search":
-        return reg.pubmed_search(**pick("term", "limit", "sort"))
+        return reg.pubmed_search(**pick("term", "limit", "sort", "abstracts"))
     if name == "guidance_search":
         return reg.guidance_search(**pick("query", "topic", "status", "max_age_days"))
     if name == "regulatory_snapshot":
@@ -270,6 +283,8 @@ def _dispatch(name: str, args: dict[str, Any]) -> dict:
         return reg.kb_get(**pick("key", "source_type"))
     if name == "kb_stats":
         return reg.kb_stats()
+    if name == "kb_stale":
+        return reg.kb_stale(days=args.get("days"))
     if name == "kb_note_add":
         sources = args.get("sources")
         return reg.kb_note_add(
